@@ -20,12 +20,14 @@ class _ConfiguredLLMProvider:
         *,
         response_model: type[OutputT],
         correlation_id: str | None = None,
+        timeout_seconds: float | None = None,
     ) -> LLMResult[OutputT]:
         provider = OpenAICompatibleProvider()
         return await provider.generate(
             prompt,
             response_model=response_model,
             correlation_id=correlation_id,
+            timeout_seconds=timeout_seconds,
         )
 
 

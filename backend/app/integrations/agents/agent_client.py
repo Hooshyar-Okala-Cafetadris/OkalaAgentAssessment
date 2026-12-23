@@ -291,12 +291,17 @@ class AgentServiceClient:
         payload: Any,
         *,
         correlation_id: str | None = None,
+        timeout_seconds: float | None = None,
         _log_operation: bool = True,
     ) -> httpx.Response:
         """Send JSON to a contract-approved workflow path."""
 
         if path not in allowed_workflow_endpoints():
             raise ValueError("unsupported Agent Service workflow endpoint")
+        if timeout_seconds is not None and (
+            not math.isfinite(timeout_seconds) or timeout_seconds <= 0
+        ):
+            raise ValueError("Agent Service request timeout must be positive")
 
         secret = self._shared_secret
         if secret is None or not secret.get_secret_value().strip():
@@ -321,10 +326,17 @@ class AgentServiceClient:
                     "Authorization": f"AgentService {secret.get_secret_value()}"
                 }
                 headers["X-Correlation-ID"] = correlation_id
+                request_options = {}
+                if timeout_seconds is not None:
+                    request_options["timeout"] = httpx.Timeout(
+                        timeout_seconds,
+                        connect=self._client.timeout.connect,
+                    )
                 response = await self._client.post(
                     path,
                     json=payload,
                     headers=headers,
+                    **request_options,
                 )
             except httpx.TimeoutException:
                 raise AgentServiceTimeoutError() from None

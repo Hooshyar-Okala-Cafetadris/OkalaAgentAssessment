@@ -77,6 +77,10 @@ def _report_state_key(chat_id: int, telegram_user_id: int) -> str:
     return f"okala:telegram:report-flow:{chat_id}:{telegram_user_id}"
 
 
+def _agent_state_key(telegram_user_id: int) -> str:
+    return f"okala:telegram:agent-flow:{telegram_user_id}"
+
+
 def _parse_candidate_name(message: str) -> str | None:
     normalized = re.sub(r"\s+", " ", message.strip())
     patterns = (
@@ -277,9 +281,144 @@ def create_dispatcher(settings: Settings) -> Dispatcher:
     async def cancel_flow(message: Message) -> None:
         if message.from_user is not None:
             await clear_state(_state_key(message.from_user.id))
+            await clear_state(_agent_state_key(message.from_user.id))
             if message.chat is not None:
                 await clear_state(_report_state_key(message.chat.id, message.from_user.id))
         await message.answer("فرایند ساخت لینک آزمون لغو شد.")
+
+    # Match the Telegram command text explicitly as well as accepting the
+    # group-chat form; this does not depend on Telegram supplying command entities.
+    @dispatcher.message(F.text.regexp(r"^/agent(?:@[A-Za-z0-9_]+)?(?:\s|$)"))
+    async def agent_command(message: Message) -> None:
+        if message.from_user is None:
+            await message.answer("شناسه تلگرام شما قابل شناسایی نیست.")
+            return
+        try:
+            await set_state(
+                _agent_state_key(message.from_user.id),
+                {"status": "awaiting_message", "telegram_user_id": message.from_user.id},
+            )
+        except Exception as error:
+            logger.warning("Telegram Agent state write failed (%s)", type(error).__name__)
+            await message.answer("ذخیره وضعیت درخواست ممکن نشد. کمی بعد دوباره تلاش کنید.")
+            return
+        await message.answer("درخواست ساخت آزمون را در یک پیام متنی بنویسید. برای لغو /cancel را بزنید.")
+
+    async def handle_agent_text(
+        message: Message, user_id: int, prompt: str, state: dict[str, Any]
+    ) -> None:
+        key = _agent_state_key(user_id)
+        if not prompt.strip():
+            await message.answer("متن درخواست خالی است. لطفاً درخواست را بنویسید یا /cancel را بزنید.")
+            return
+        if state.get("status") == "awaiting_clarification":
+            original = state.get("message")
+            question = state.get("clarification_question")
+            if not isinstance(original, str) or not isinstance(question, str):
+                await clear_state(key)
+                await message.answer("وضعیت درخواست معتبر نیست. لطفاً دوباره /agent را اجرا کنید.")
+                return
+            prompt = f"درخواست اولیه: {original}\nپاسخ به سؤال تکمیلی «{question}»: {prompt}"
+        try:
+            response = await client.post(
+                "/api/v1/telegram/assessment/agent",
+                json={"telegram_user_id": user_id, "message": prompt},
+                timeout=httpx.Timeout(120.0, connect=3.0),
+            )
+            if response.status_code == 401:
+                await clear_state(key)
+                await message.answer("حساب شما متصل نیست یا دسترسی HR ندارید. ابتدا /link را انجام دهید.")
+                return
+            if response.status_code in {400, 422}:
+                await clear_state(key)
+                await message.answer("درخواست معتبر نیست. لطفاً آن را به صورت یک پیام متنی روشن ارسال کنید.")
+                return
+            if response.status_code == 409:
+                await clear_state(key)
+                await message.answer("ساخت آزمون با تعارض روبه‌رو شد و لینک جدیدی صادر نشد.")
+                return
+            if response.status_code == 404:
+                await clear_state(key)
+                await message.answer("قالب انتخاب‌شده دیگر در دسترس نیست. لطفاً درخواست را دوباره بررسی کنید.")
+                return
+            response.raise_for_status()
+            data = response.json()
+            if not isinstance(data, dict):
+                raise ValueError("Invalid Telegram Agent response")
+            if data.get("status") == "needs_clarification":
+                question = data.get("clarification_question")
+                if not isinstance(question, str) or not question.strip():
+                    raise ValueError("Invalid Telegram Agent clarification")
+                await set_state(
+                    key,
+                    {
+                        "status": "awaiting_clarification",
+                        "telegram_user_id": user_id,
+                        "message": prompt,
+                        "clarification_question": question,
+                    },
+                )
+                await message.answer(question)
+                return
+            if data.get("status") != "complete":
+                raise ValueError("Invalid Telegram Agent status")
+            candidate = data.get("candidate")
+            template_id = data.get("exam_template_id")
+            if (
+                not isinstance(candidate, dict)
+                or not isinstance(candidate.get("first_name"), str)
+                or not candidate["first_name"].strip()
+                or not isinstance(candidate.get("last_name"), str)
+                or not candidate["last_name"].strip()
+                or isinstance(template_id, bool)
+                or not isinstance(template_id, int)
+                or template_id <= 0
+            ):
+                raise ValueError("Invalid Telegram Agent details")
+            phone, email = candidate.get("phone"), candidate.get("email")
+            if not ((isinstance(phone, str) and phone.strip()) or (isinstance(email, str) and email.strip())):
+                raise ValueError("Telegram Agent result has no contact")
+            template_name = data.get("exam_template_name")
+            invitation = data.get("invitation")
+            invitation_url = invitation.get("invitation_url") if isinstance(invitation, dict) else None
+            parsed_url = urlsplit(invitation_url) if isinstance(invitation_url, str) else None
+            if (
+                not isinstance(template_name, str)
+                or not template_name.strip()
+                or not isinstance(invitation, dict)
+                or isinstance(invitation.get("exam_id"), bool)
+                or not isinstance(invitation.get("exam_id"), int)
+                or isinstance(invitation.get("invitation_id"), bool)
+                or not isinstance(invitation.get("invitation_id"), int)
+                or parsed_url is None
+                or parsed_url.scheme not in {"http", "https"}
+                or not parsed_url.netloc
+                or parsed_url.username is not None
+                or parsed_url.password is not None
+                or not parsed_url.path.startswith("/exam/inv/")
+            ):
+                raise ValueError("Backend did not return a confirmed invitation")
+            contact_lines = []
+            if isinstance(phone, str) and phone.strip():
+                contact_lines.append(f"شماره تلفن: {phone}")
+            if isinstance(email, str) and email.strip():
+                contact_lines.append(f"ایمیل: {email}")
+            summary = (
+                "آزمون و دعوت‌نامه با موفقیت ساخته شد.\n"
+                f"داوطلب: {candidate['first_name'].strip()} {candidate['last_name'].strip()}\n"
+                + "\n".join(contact_lines)
+                + f"\nقالب آزمون: {template_name} (شناسه {template_id})\n"
+                + f"لینک اختصاصی آزمون: {invitation_url}"
+            )
+            await clear_state(key)
+            await message.answer(summary)
+        except httpx.TimeoutException:
+            logger.warning("Telegram Agent Backend request timed out")
+            await clear_state(key)
+            await message.answer("مهلت دریافت پاسخ به پایان رسید. لطفاً کمی بعد دوباره تلاش کنید.")
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            await clear_state(key)
+            await message.answer("دریافت پاسخ از سرور ناموفق بود. کمی بعد دوباره تلاش کنید.")
 
     async def ask_assistant(message: Message, prompt: str, exam_template_id: int | None = None) -> None:
         if message.from_user is None:
@@ -568,7 +707,7 @@ def create_dispatcher(settings: Settings) -> Dispatcher:
             return None
 
     async def process_user_text(message: Message, text: str) -> None:
-        if message.from_user is None or not text.strip():
+        if message.from_user is None:
             await message.answer("پیام قابل پردازش نیست.")
             return
         user_id = message.from_user.id
@@ -576,6 +715,13 @@ def create_dispatcher(settings: Settings) -> Dispatcher:
             state = await get_state(_state_key(user_id))
             if state is not None:
                 await handle_candidate_text(message, user_id, text.strip(), state)
+                return
+            agent_state = await get_state(_agent_state_key(user_id))
+            if agent_state is not None:
+                await handle_agent_text(message, user_id, text.strip(), agent_state)
+                return
+            if not text.strip():
+                await message.answer("پیام قابل پردازش نیست.")
                 return
             await natural_language_report(message, text.strip())
         except Exception as error:

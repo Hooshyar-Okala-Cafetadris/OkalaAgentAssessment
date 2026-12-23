@@ -114,6 +114,20 @@ def test_sends_configured_request_and_parses_typed_response(
             assert "request-123" not in value
 
 
+def test_request_timeout_override_is_per_call_and_existing_default_is_preserved() -> None:
+    observed: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        observed.append(request.extensions["timeout"]["read"])
+        return provider_response('{"summary":"ok"}')
+
+    provider = OpenAICompatibleProvider(settings(), transport=httpx.MockTransport(handler))
+    asyncio.run(provider.generate("prompt", response_model=Summary, timeout_seconds=90.0))
+    asyncio.run(provider.generate("prompt", response_model=Summary))
+
+    assert observed == [90.0, 7.0]
+
+
 def test_maps_timeout_to_safe_error(caplog: pytest.LogCaptureFixture) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("sensitive transport details", request=request)

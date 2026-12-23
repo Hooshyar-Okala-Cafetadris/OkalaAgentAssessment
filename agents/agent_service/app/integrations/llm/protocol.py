@@ -27,4 +27,5 @@ class LLMProvider(Protocol):
         *,
         response_model: type[OutputT],
         correlation_id: str | None = None,
+        timeout_seconds: float | None = None,
     ) -> LLMResult[OutputT]: ...

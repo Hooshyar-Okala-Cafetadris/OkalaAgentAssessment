@@ -76,7 +76,7 @@ class DispatcherTests(unittest.TestCase):
 
     def test_dispatcher_registers_command_and_fallback_handlers(self):
         self.assertTrue(self.dispatcher.resolve_used_update_types())
-        self.assertEqual(len(self.dispatcher.message.handlers), 13)
+        self.assertEqual(len(self.dispatcher.message.handlers), 14)
         self.assertEqual(len(self.dispatcher.errors.handlers), 1)
 
     def test_text_fallback_returns_linking_hint(self):
@@ -104,10 +104,11 @@ class DispatcherTests(unittest.TestCase):
         )
 
     def test_candidate_state_namespace_is_separate_from_report_namespace(self):
-        from bot import _report_state_key, _state_key
+        from bot import _agent_state_key, _report_state_key, _state_key
 
         self.assertNotEqual(_state_key(123), _report_state_key(-1001, 123))
         self.assertEqual(_report_state_key(-1001, 123), "okala:telegram:report-flow:-1001:123")
+        self.assertEqual(_agent_state_key(123), "okala:telegram:agent-flow:123")
 
     def test_candidate_flow_state_uses_explicit_ttl(self):
         from bot import _state_key
@@ -266,6 +267,281 @@ class DispatcherTests(unittest.TestCase):
         self.run_async(handler(message))
         message.answer.assert_awaited_once()
         self.assertIn("OPENAI_API_KEY", message.answer.await_args.args[0])
+
+    def test_agent_command_starts_independent_text_flow(self):
+        from bot import _agent_state_key
+
+        message = AsyncMock()
+        message.from_user = SimpleNamespace(id=456)
+        self.run_async(self.message_handler("agent_command")(message))
+        self.redis.set.assert_awaited_with(
+            _agent_state_key(456),
+            '{"status": "awaiting_message", "telegram_user_id": 456}',
+            ex=1800,
+        )
+        self.assertIn("/cancel", message.answer.await_args.args[0])
+
+    def test_exact_agent_command_reaches_specific_handler_not_fallback(self):
+        from aiogram import Bot
+        from aiogram.types import Message, Update
+        from bot import _agent_state_key
+
+        bot = Bot(token="123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi")
+        update = Update.model_validate(
+            {
+                "update_id": 1,
+                "message": {
+                    "message_id": 10,
+                    "date": 1_767_000_000,
+                    "chat": {"id": 456, "type": "private"},
+                    "from": {"id": 456, "is_bot": False, "first_name": "HR"},
+                    "text": "/agent",
+                },
+            },
+            context={"bot": bot},
+        )
+        answers = []
+
+        async def capture_answer(_message, text, **_kwargs):
+            answers.append(text)
+
+        async def invoke():
+            with patch.object(Message, "answer", new=capture_answer):
+                await self.dispatcher.feed_update(bot, update)
+
+        self.run_async(invoke())
+        self.assertEqual(len(answers), 1)
+        self.assertIn("درخواست ساخت آزمون", answers[0])
+        self.assertNotIn("این نوع پیام پشتیبانی نمی‌شود", answers[0])
+        self.redis.set.assert_awaited_with(
+            _agent_state_key(456),
+            '{"status": "awaiting_message", "telegram_user_id": 456}',
+            ex=1800,
+        )
+
+    def test_agent_text_sends_request_and_displays_candidate_and_template(self):
+        from bot import _agent_state_key
+
+        self.redis.get.side_effect = [None, '{"status": "awaiting_message", "telegram_user_id": 456}']
+        message = AsyncMock()
+        message.from_user = SimpleNamespace(id=456)
+        message.text = "برای علی رضایی آزمون برنامه‌نویسی بساز"
+        agent_result = {
+            "status": "complete",
+            "candidate": {"first_name": "علی", "last_name": "رضایی", "phone": "09121234567", "email": None},
+            "exam_template_id": 15,
+            "exam_template_name": "استخدام برنامه‌نویس",
+            "missing_fields": [],
+            "clarification_question": None,
+            "invitation": {
+                "exam_id": 500,
+                "invitation_id": 700,
+                "candidate_name": "علی رضایی",
+                "template_name": "استخدام برنامه‌نویس",
+                "invitation_url": "https://assessment.test/exam/inv/real-token",
+                "duration_minutes": 25,
+                "available_until": "2026-12-18T10:00:00Z",
+            },
+        }
+        backend_result = httpx.Response(200, json=agent_result, request=httpx.Request("POST", "http://backend/agent"))
+
+        async def invoke():
+            with patch("bot.httpx.AsyncClient.post", new_callable=AsyncMock, return_value=backend_result) as post:
+                await self.message_handler("handle_text_message")(message)
+            return post
+
+        post = self.run_async(invoke())
+        self.assertEqual(post.await_args_list[0].args[0], "/api/v1/telegram/assessment/agent")
+        self.assertEqual(post.await_args_list[0].kwargs["json"], {"telegram_user_id": 456, "message": message.text})
+        post.assert_awaited_once()
+        answer = message.answer.await_args.args[0]
+        self.assertIn("علی رضایی", answer)
+        self.assertIn("09121234567", answer)
+        self.assertIn("استخدام برنامه‌نویس", answer)
+        self.assertIn("با موفقیت ساخته شد", answer)
+        self.assertIn("https://assessment.test/exam/inv/real-token", answer)
+        self.redis.delete.assert_awaited_with(_agent_state_key(456), f"{_agent_state_key(456)}:claim")
+
+    def test_agent_clarification_is_shown_without_template_lookup(self):
+        from bot import _agent_state_key
+
+        self.redis.get.side_effect = [None, '{"status": "awaiting_message", "telegram_user_id": 456}']
+        message = AsyncMock()
+        message.from_user = SimpleNamespace(id=456)
+        message.text = "برای علی آزمون بساز"
+        question = "نام خانوادگی و راه تماس داوطلب چیست؟"
+        response = httpx.Response(
+            200,
+            json={"status": "needs_clarification", "clarification_question": question},
+            request=httpx.Request("POST", "http://backend/agent"),
+        )
+
+        async def invoke():
+            with patch("bot.httpx.AsyncClient.post", new_callable=AsyncMock, return_value=response) as post:
+                await self.message_handler("handle_text_message")(message)
+            return post
+
+        post = self.run_async(invoke())
+        post.assert_awaited_once_with(
+            "/api/v1/telegram/assessment/agent",
+            json={"telegram_user_id": 456, "message": message.text},
+        )
+        message.answer.assert_awaited_once_with(question)
+        self.redis.set.assert_awaited_with(
+            _agent_state_key(456),
+            '{"status": "awaiting_clarification", "telegram_user_id": 456, "message": "برای علی آزمون بساز", "clarification_question": "نام خانوادگی و راه تماس داوطلب چیست؟"}',
+            ex=1800,
+        )
+
+    def test_agent_followup_resubmits_original_request_with_clarification_answer(self):
+        self.redis.get.side_effect = [
+            None,
+            '{"status": "awaiting_message", "telegram_user_id": 456}',
+            None,
+            '{"status": "awaiting_clarification", "telegram_user_id": 456, "message": "درخواست اولیه", "clarification_question": "نام خانوادگی چیست؟"}',
+        ]
+        message = AsyncMock()
+        message.from_user = SimpleNamespace(id=456)
+        message.text = "برای علی آزمون برنامه‌نویسی بساز"
+        clarification = httpx.Response(
+            200,
+            json={"status": "needs_clarification", "clarification_question": "نام خانوادگی چیست؟"},
+            request=httpx.Request("POST", "http://backend/agent"),
+        )
+        complete = httpx.Response(
+            200,
+            json={
+                "status": "complete",
+                "candidate": {"first_name": "علی", "last_name": "رضایی", "phone": "09121234567", "email": None},
+                "exam_template_id": 15,
+                "exam_template_name": "استخدام برنامه‌نویس",
+                "missing_fields": [],
+                "clarification_question": None,
+                "invitation": {
+                    "exam_id": 500,
+                    "invitation_id": 700,
+                    "candidate_name": "علی رضایی",
+                    "template_name": "استخدام برنامه‌نویس",
+                    "invitation_url": "https://assessment.test/exam/inv/real-token",
+                    "duration_minutes": 25,
+                    "available_until": "2026-12-18T10:00:00Z",
+                },
+            },
+            request=httpx.Request("POST", "http://backend/agent"),
+        )
+
+        async def invoke():
+            with patch("bot.httpx.AsyncClient.post", new_callable=AsyncMock, side_effect=[clarification, complete]) as post:
+                await self.message_handler("handle_text_message")(message)
+                message.text = "رضایی"
+                await self.message_handler("handle_text_message")(message)
+            return post
+
+        post = self.run_async(invoke())
+        followup = post.await_args_list[1].kwargs["json"]["message"]
+        self.assertIn("درخواست اولیه", followup)
+        self.assertIn("نام خانوادگی چیست؟", followup)
+        self.assertIn("رضایی", followup)
+        self.assertIn("با موفقیت ساخته شد", message.answer.await_args_list[-1].args[0])
+        self.assertIn("https://assessment.test/exam/inv/real-token", message.answer.await_args_list[-1].args[0])
+
+    def test_agent_complete_without_confirmed_invitation_never_shows_success_or_link(self):
+        self.redis.get.side_effect = [None, '{"status": "awaiting_message", "telegram_user_id": 456}']
+        message = AsyncMock()
+        message.from_user = SimpleNamespace(id=456)
+        message.text = "درخواست کامل"
+        response = httpx.Response(
+            200,
+            json={
+                "status": "complete",
+                "candidate": {"first_name": "علی", "last_name": "رضایی", "phone": "09121234567", "email": None},
+                "exam_template_id": 15,
+                "exam_template_name": "قالب آزمون",
+                "missing_fields": [],
+                "clarification_question": None,
+                "invitation": None,
+            },
+            request=httpx.Request("POST", "http://backend/agent"),
+        )
+
+        async def invoke():
+            with patch("bot.httpx.AsyncClient.post", new_callable=AsyncMock, return_value=response):
+                await self.message_handler("handle_text_message")(message)
+
+        self.run_async(invoke())
+        answer = message.answer.await_args.args[0]
+        self.assertNotIn("با موفقیت ساخته شد", answer)
+        self.assertNotIn("http", answer)
+
+    def test_agent_invalid_backend_request_shows_persian_error(self):
+        self.redis.get.side_effect = [None, '{"status": "awaiting_message", "telegram_user_id": 456}']
+        message = AsyncMock()
+        message.from_user = SimpleNamespace(id=456)
+        message.text = "درخواست"
+        response = httpx.Response(422, json={"detail": "invalid"}, request=httpx.Request("POST", "http://backend/agent"))
+
+        async def invoke():
+            with patch("bot.httpx.AsyncClient.post", new_callable=AsyncMock, return_value=response) as post:
+                await self.message_handler("handle_text_message")(message)
+            return post
+
+        post = self.run_async(invoke())
+        post.assert_awaited_once()
+        self.assertIn("معتبر نیست", message.answer.await_args.args[0])
+
+    def test_agent_blank_message_keeps_state_and_skips_backend(self):
+        from bot import _agent_state_key
+
+        self.redis.get.side_effect = [None, '{"status": "awaiting_message", "telegram_user_id": 456}']
+        message = AsyncMock()
+        message.from_user = SimpleNamespace(id=456)
+        message.text = "   "
+
+        async def invoke():
+            with patch("bot.httpx.AsyncClient.post", new_callable=AsyncMock) as post:
+                await self.message_handler("handle_text_message")(message)
+            return post
+
+        post = self.run_async(invoke())
+        post.assert_not_awaited()
+        self.assertIn("خالی", message.answer.await_args.args[0])
+        self.redis.delete.assert_not_awaited()
+
+    def test_agent_timeout_returns_persian_retry_message(self):
+        self.redis.get.side_effect = [None, '{"status": "awaiting_message", "telegram_user_id": 456}']
+        message = AsyncMock()
+        message.from_user = SimpleNamespace(id=456)
+        message.text = "ساخت آزمون برای علی"
+
+        async def invoke():
+            with patch("bot.httpx.AsyncClient.post", new_callable=AsyncMock, side_effect=httpx.TimeoutException("timeout")) as post:
+                await self.message_handler("handle_text_message")(message)
+                self.assertEqual(post.await_args.kwargs["timeout"].read, 120.0)
+
+        self.run_async(invoke())
+        self.assertIn("مهلت", message.answer.await_args.args[0])
+
+    def test_existing_request_keeps_shared_backend_timeout(self):
+        message = AsyncMock()
+        message.from_user = SimpleNamespace(id=456)
+        message.text = "سلام"
+
+        async def invoke():
+            with patch("bot.httpx.AsyncClient.post", new_callable=AsyncMock) as post:
+                await self.message_handler("handle_text_message")(message)
+                return post
+
+        post = self.run_async(invoke())
+        self.assertNotIn("timeout", post.await_args.kwargs)
+
+    def test_cancel_clears_agent_state(self):
+        from bot import _agent_state_key
+
+        message = AsyncMock()
+        message.from_user = SimpleNamespace(id=456)
+        message.chat = SimpleNamespace(id=-1002)
+        self.run_async(self.message_handler("cancel_flow")(message))
+        self.redis.delete.assert_any_await(_agent_state_key(456), f"{_agent_state_key(456)}:claim")
 
 
 if __name__ == "__main__":

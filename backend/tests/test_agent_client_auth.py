@@ -300,6 +300,24 @@ def test_from_settings_applies_configured_timeouts(
     asyncio.run(client.aclose())
 
 
+def test_default_workflow_timeout_is_unchanged_by_per_request_support() -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json={})
+
+    client = make_client(handler)
+    asyncio.run(
+        client.post_workflow(
+            "/api/v1/workflows/attempt-event-summary", {}, correlation_id="timeout-test"
+        )
+    )
+    assert captured[0].extensions["timeout"]["read"] == 35.0
+    assert client._client.timeout.read == 35.0
+    asyncio.run(client.aclose())
+
+
 def test_wire_event_enum_matches_the_exact_approved_twelve_values() -> None:
     from app.integrations.agents.contracts import AttemptEventType
 

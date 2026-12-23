@@ -1090,6 +1090,9 @@ def test_no_api_route_exposes_retention_or_deleted_sensitive_data():
         # returns question content, options, answer keys, or scores.
         "/api/v1/telegram/assessment/templates",
         "/api/v1/telegram/assessment/invitations",
+        # Telegram Agent extraction resolves linked HR, passes only that HR's
+        # permitted template IDs/names to the Agent Service, and creates no exam.
+        "/api/v1/telegram/assessment/agent",
         # The Telegram assistant proxy resolves an existing HR account and
         # delegates to the existing allowlisted assistant contract only.
         "/api/v1/assistant/telegram-chat",

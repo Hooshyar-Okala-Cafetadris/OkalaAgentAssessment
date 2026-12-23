@@ -48,6 +48,7 @@ class OpenAICompatibleProvider:
         *,
         response_model: type[OutputT],
         correlation_id: str | None = None,
+        timeout_seconds: float | None = None,
     ) -> LLMResult[OutputT]:
         """Return a response validated against `response_model`.
 
@@ -72,7 +73,11 @@ class OpenAICompatibleProvider:
         try:
             async with httpx.AsyncClient(
                 transport=self._transport,
-                timeout=self.settings.request_timeout_seconds,
+                timeout=(
+                    self.settings.request_timeout_seconds
+                    if timeout_seconds is None
+                    else timeout_seconds
+                ),
             ) as client:
                 response = await client.post(
                     self.settings.api_endpoint,
